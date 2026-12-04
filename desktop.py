@@ -1,9 +1,11 @@
 import sys
+from math import ceil, isfinite
 import numpy as np
 from scipy.special import jv, jn_zeros
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QFormLayout, QLabel, QLineEdit,
-                             QPushButton, QTabWidget, QMessageBox, QGroupBox, QCheckBox)
+                             QPushButton, QTabWidget, QMessageBox, QGroupBox, QCheckBox,
+                             QProgressDialog)
 from PyQt5.QtCore import Qt
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qt5agg import NavigationToolbar2QT as NavigationToolbar
@@ -84,34 +86,44 @@ class WaveguideCalculator:
 
         return x
 
-    def solve(self, I, K):
+    def solve(self, I, K, *, layers=None, columns=None, on_progress=None):
+        """Возвращает поле на выбранных слоях и радиальных узлах либо на всей сетке."""
         hr = self.R / I
         hz = self.L / K
-
         r = np.linspace(0, self.R, I + 1)
-        z = np.linspace(0, self.L, K + 1)
+        if layers is None:
+            layers = range(K + 1)
+        z = np.asarray(layers, dtype=np.float64) * hz
+        if layers[-1] == K:
+            z[-1] = self.L
 
-        u = np.zeros((K + 1, I + 1), dtype=np.complex128)
-
-        # Начальное условие psi(r) = 12, при r in [0, 0.1R], иначе 0
-        for i in range(I):
-            if r[i] <= self.c_frac * self.R:
-                u[0, i] = self.A_amp
-            else:
-                u[0, i] = 0.0
-
-        # Получаем коэффициенты
+        field = np.zeros(I, dtype=np.complex128)
+        field[r[:I] <= self.c_frac * self.R] = self.A_amp
         a, b, c = self.get_matrix_coeffs(I, hr, hz)
 
-        for k in range(1, K + 1):
-            f = u[k - 1, :I]
+        # Узел r = R остаётся нулевым и не входит в вектор прогонки.
+        if columns is None:
+            output_columns = slice(None, -1)
+            field_columns = slice(None)
+        else:
+            columns = np.asarray(columns, dtype=np.intp)
+            output_columns = columns < I
+            field_columns = columns[output_columns]
+            r = r[columns]
+        u = np.zeros((len(layers), len(r)), dtype=np.complex128)
 
-            b_sweep, f_sweep = self.get_sweep_coeffs(a, b, c, f)
-            u_k = self.backward_substitution(b_sweep, f_sweep)
+        layer = 0
+        for row, target in enumerate(layers):
+            while layer < target:
+                b_sweep, f_sweep = self.get_sweep_coeffs(a, b, c, field)
+                field = self.backward_substitution(b_sweep, f_sweep)
+                layer += 1
+                if on_progress is not None and layer % 32 == 0:
+                    on_progress(layer)
+            u[row, output_columns] = field[field_columns]
 
-            u[k, :I] = u_k
-            u[k, I] = 0.0
-
+        if on_progress is not None:
+            on_progress(layer)
         return r, z, u, hr, hz
 
 
@@ -155,6 +167,10 @@ class FourierBesselCalculator:
     def calculate_u_n_terms(self, r, z, n_terms):
         """Вычисляет поле U(r, z) для заданного количества членов ряда (от 1 до n_terms)."""
         return self.calculate_u_range(r, z, 1, n_terms)
+
+
+class CalculationCancelled(Exception):
+    pass
 
 
 class CourseworkApp(QMainWindow):
@@ -224,13 +240,24 @@ class CourseworkApp(QMainWindow):
         form_r = QFormLayout(controls_r)
 
         self.r_z_vals = QLineEdit('0.0, 0.5, 1.0, 1.5, 2.0')
+        self.r_z_vals.setToolTip(
+            "При сравнении сеток поле между соседними слоями интерполируется в заданном сечении."
+        )
         self.r_Nr = QLineEdit('100')
         self.r_Nz = QLineEdit('100')
+        count_hint = (
+            "Введите число точек или список целых чисел через запятую. "
+            "Два списка сопоставляются попарно. Одно значение действует для всех сеток."
+        )
+        self.r_Nr.setToolTip(count_hint)
+        self.r_Nz.setToolTip(count_hint)
         btn_r = QPushButton("Построить график")
         btn_r.clicked.connect(self.plot_r)
 
         self.r_hr_label = QLabel("—")
         self.r_hz_label = QLabel("—")
+        self.r_hr_label.setWordWrap(True)
+        self.r_hz_label.setWordWrap(True)
 
         form_r.addRow(QLabel("Z сечения:"), self.r_z_vals)
         form_r.addRow(QLabel("Точек по r:"), self.r_Nr)
@@ -258,13 +285,20 @@ class CourseworkApp(QMainWindow):
         form_z = QFormLayout(controls_z)
 
         self.z_r_vals = QLineEdit('0.0, 1.0, 2.0, 3.0, 4.0')
+        self.z_r_vals.setToolTip(
+            "При сравнении сеток поле интерполируется между соседними радиальными узлами в заданном сечении."
+        )
         self.z_Nr = QLineEdit('100')
         self.z_Nz = QLineEdit('100')
+        self.z_Nr.setToolTip(count_hint)
+        self.z_Nz.setToolTip(count_hint)
         btn_z = QPushButton("Построить график")
         btn_z.clicked.connect(self.plot_z)
 
         self.z_hr_label = QLabel("—")
         self.z_hz_label = QLabel("—")
+        self.z_hr_label.setWordWrap(True)
+        self.z_hz_label.setWordWrap(True)
 
         form_z.addRow(QLabel("R сечения:"), self.z_r_vals)
         form_z.addRow(QLabel("Точек по r:"), self.z_Nr)
@@ -284,102 +318,153 @@ class CourseworkApp(QMainWindow):
         layout_z.addLayout(plot_layout_z)
         self.tabs.addTab(self.tab_z, "Распределение от z")
 
+    @staticmethod
+    def grid_intervals(points, axis):
+        message = f"Укажите по {axis} целые числа точек больше 1 через запятую."
+        try:
+            intervals = [int(value) - 1 for value in points.split(',')]
+        except ValueError as error:
+            raise ValueError(message) from error
+        if min(intervals) < 1:
+            raise ValueError(message)
+        return intervals
+
     def plot_r(self):
-        p = self.get_global_params()
-        if not p: return
-        try:
-            Z_vals = [float(x.strip()) for x in self.r_z_vals.text().split(',')]
-            Nr = int(self.r_Nr.text())
-            Nz = int(self.r_Nz.text())
-        except ValueError:
-            QMessageBox.critical(self, "Ошибка", "Проверьте параметры графика R.")
-            return
-
-        I = Nr - 1
-        K = Nz - 1
-        if I <= 0 or K <= 0:
-            QMessageBox.critical(self, "Ошибка", "Количество точек должно быть > 1.")
-            return
-
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            calc = WaveguideCalculator(p['R'], p['L'], p['lam'], p['n_ref'], p['A_amp'], p['c_frac'])
-            r, z, u, hr, hz = calc.solve(I, K)
-
-            self.r_hr_label.setText(f"{hr:.5f}")
-            self.r_hz_label.setText(f"{hz:.5f}")
-
-            self.fig_r.clear()
-            ax = self.fig_r.add_subplot(111)
-
-            for z_val in Z_vals:
-                if z_val < 0 or z_val > p['L']:
-                    continue
-                idx = int(round(z_val / hz))
-                idx = min(max(idx, 0), K)
-                u_slice = u[idx, :]
-                ax.plot(r, np.abs(u_slice), label=f'z = {z_val:.2f}')
-
-            ax.set_title('Распределение поля вдоль r')
-            ax.set_xlabel('Радиус r, мкм')
-            ax.set_ylabel('|U(r,z)|')
-            ax.grid(True)
-            ax.legend()
-            self.fig_r.tight_layout()
-            self.canvas_r.draw()
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка расчетов", str(e))
-        finally:
-            QApplication.restoreOverrideCursor()
+        self._plot_distribution('r')
 
     def plot_z(self):
+        self._plot_distribution('z')
+
+    def _plot_distribution(self, axis):
+        along_r = axis == 'r'
+        if along_r:
+            fixed_axis, extent_key = 'z', 'L'
+            section_input, points_r, points_z = self.r_z_vals, self.r_Nr, self.r_Nz
+            figure, canvas = self.fig_r, self.canvas_r
+            hr_label, hz_label = self.r_hr_label, self.r_hz_label
+            axis_label = 'Радиус r, мкм'
+        else:
+            fixed_axis, extent_key = 'r', 'R'
+            section_input, points_r, points_z = self.z_r_vals, self.z_Nr, self.z_Nz
+            figure, canvas = self.fig_z, self.canvas_z
+            hr_label, hz_label = self.z_hr_label, self.z_hz_label
+            axis_label = 'Продольная координата z, мкм'
+
         p = self.get_global_params()
-        if not p: return
+        if not p:
+            return
+
         try:
-            R_vals = [float(x.strip()) for x in self.z_r_vals.text().split(',')]
-            Nr = int(self.z_Nr.text())
-            Nz = int(self.z_Nz.text())
+            sections = [float(value) for value in section_input.text().split(',')]
         except ValueError:
-            QMessageBox.critical(self, "Ошибка", "Проверьте параметры графика Z.")
+            QMessageBox.critical(
+                self, "Ошибка ввода", f"Укажите координаты сечений {fixed_axis} через запятую."
+            )
             return
 
-        I = Nr - 1
-        K = Nz - 1
-        if I <= 0 or K <= 0:
-            QMessageBox.critical(self, "Ошибка", "Количество точек должно быть > 1.")
+        try:
+            if not all(isfinite(p[key]) and p[key] > 0 for key in ('R', 'L')):
+                raise ValueError("Радиус R и длина L должны быть конечными положительными числами.")
+            extent = p[extent_key]
+            sections = [value for value in sections if 0 <= value <= extent]
+            if not sections:
+                raise ValueError(f"Укажите хотя бы одно сечение {fixed_axis} от 0 до {extent:g} мкм.")
+            radial = self.grid_intervals(points_r.text(), 'r')
+            longitudinal = self.grid_intervals(points_z.text(), 'z')
+            if len(radial) == 1:
+                radial *= len(longitudinal)
+            if len(longitudinal) == 1:
+                longitudinal *= len(radial)
+            if len(radial) != len(longitudinal):
+                raise ValueError(
+                    "Укажите одинаковое количество значений в обоих списках "
+                    "или одно общее число точек по одной координате."
+                )
+            grids = list(dict.fromkeys(zip(radial, longitudinal)))
+        except ValueError as error:
+            QMessageBox.critical(self, "Ошибка ввода", str(error))
             return
 
+        comparison = len(grids) > 1
+        curves = []
+        progress = None
+        error_message = None
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
+            if self.isVisible():
+                progress = QProgressDialog("", "Отмена", 0, len(grids) * 1000, self)
+                progress.setWindowTitle("Расчёт распределения")
+                progress.setWindowModality(Qt.WindowModal)
+                progress.setAutoClose(False)
+                progress.setAutoReset(False)
+                progress.setMinimumDuration(0)
+                progress.show()
+
             calc = WaveguideCalculator(p['R'], p['L'], p['lam'], p['n_ref'], p['A_amp'], p['c_frac'])
-            r, z, u, hr, hz = calc.solve(I, K)
+            for mesh_index, (I, K) in enumerate(grids):
+                intervals = K if along_r else I
+                step = extent / intervals
+                positions = [min(value / step, intervals) for value in sections]
+                if comparison:
+                    bounds = [(int(position), ceil(position)) for position in positions]
+                else:
+                    bounds = [(round(position), round(position)) for position in positions]
+                nodes = sorted({node for pair in bounds for node in pair})
+                sample_index = {node: index for index, node in enumerate(nodes)}
+                last_layer = nodes[-1] if along_r else K
 
-            self.z_hr_label.setText(f"{hr:.5f}")
-            self.z_hz_label.setText(f"{hz:.5f}")
+                def report_progress(layer):
+                    progress.setValue(mesh_index * 1000 + layer * 1000 // max(last_layer, 1))
+                    QApplication.processEvents()
+                    if progress.wasCanceled():
+                        raise CalculationCancelled
 
-            self.fig_z.clear()
-            ax = self.fig_z.add_subplot(111)
+                if progress is not None:
+                    progress.setLabelText(f"Сетка {mesh_index + 1} из {len(grids)} (I = {I}, K = {K})")
+                    report_progress(0)
 
-            for r_val in R_vals:
-                if r_val < 0 or r_val > p['R']:
-                    continue
-                idx = int(round(r_val / hr))
-                idx = min(max(idx, 0), I)
-                u_slice = u[:, idx]
-                ax.plot(z, np.abs(u_slice), label=f'r = {r_val:.2f}')
+                r, z, u, hr, hz = calc.solve(
+                    I, K,
+                    layers=nodes if along_r else None,
+                    columns=None if along_r else nodes,
+                    on_progress=report_progress if progress is not None else None,
+                )
+                coordinate, profiles = (r, u) if along_r else (z, u.T)
+                for section, position, (lower, upper) in zip(sections, positions, bounds):
+                    field = profiles[sample_index[lower]]
+                    label = f'{fixed_axis} = {section:.2f}'
+                    if comparison:
+                        if lower != upper:
+                            fraction = position - lower
+                            field = (1 - fraction) * field + fraction * profiles[sample_index[upper]]
+                        label = f'{fixed_axis} = {section:.8g}, $h_r$ = {hr:.8g}, $h_z$ = {hz:.8g}'
+                    curves.append((coordinate, np.abs(field), label))
 
-            ax.set_title('Распределение поля вдоль z')
-            ax.set_xlabel('Продольная координата z, мкм')
+            figure.clear()
+            ax = figure.add_subplot(111)
+            for coordinate, field, label in curves:
+                ax.plot(coordinate, field, label=label)
+            ax.set_title(f'Распределение поля вдоль {axis}')
+            ax.set_xlabel(axis_label)
             ax.set_ylabel('|U(r,z)|')
             ax.grid(True)
             ax.legend()
-            self.fig_z.tight_layout()
-            self.canvas_z.draw()
-        except Exception as e:
-            QMessageBox.critical(self, "Ошибка расчетов", str(e))
-        finally:
-            QApplication.restoreOverrideCursor()
+            figure.tight_layout()
+            canvas.draw()
 
+            hr_label.setText(", ".join(dict.fromkeys(f"{p['R'] / I:.8g}" for I, _ in grids)))
+            hz_label.setText(", ".join(dict.fromkeys(f"{p['L'] / K:.8g}" for _, K in grids)))
+        except CalculationCancelled:
+            pass
+        except Exception as error:
+            error_message = str(error)
+        finally:
+            if progress is not None:
+                progress.close()
+                progress.deleteLater()
+            QApplication.restoreOverrideCursor()
+        if error_message is not None:
+            QMessageBox.critical(self, "Ошибка расчётов", error_message)
 
     # ===================== Аналитическое решение (ряд Фурье-Бесселя) =====================
     def setup_analytical_tabs(self):
